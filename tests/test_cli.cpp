@@ -1,13 +1,18 @@
 #include <gtest/gtest.h>
 
 #include <filesystem>
+#include <ostream>
+#include <sstream>
+#include <streambuf>
 #include <string>
 #include <vector>
 
 #include "test_util.hpp"
 
 #ifndef _WIN32
+#include <fcntl.h>
 #include <sys/stat.h>
+#include <unistd.h>
 #endif
 
 namespace sigscan {
@@ -201,12 +206,127 @@ TEST(Cli, OutputFileIsPrivateAndNotOverwrittenWithoutForce) {
 }
 
 TEST(Cli, ThreadCountDoesNotChangeOutput) {
-  const auto one = run_cli({"--log-level", "error", "scan", "-r", demo_rules(), "-f", "json", "-j",
-                            "1", sample_files()});
-  const auto many = run_cli({"--log-level", "error", "scan", "-r", demo_rules(), "-f", "json",
-                             "--threads", "8", sample_files()});
-  EXPECT_EQ(one.code, 1);
-  EXPECT_EQ(one.out, many.out);
+  for (const char* format : {"table", "json", "sarif"}) {
+    const auto one = run_cli({"--log-level", "error", "scan", "-r", demo_rules(), "-f", format,
+                              "--show-strings", "-j", "1", sample_files()});
+    EXPECT_EQ(one.code, 1);
+    for (const char* threads : {"2", "3", "8", "16", "64"}) {
+      const auto many = run_cli({"--log-level", "error", "scan", "-r", demo_rules(), "-f", format,
+                                 "--show-strings", "--threads", threads, sample_files()});
+      EXPECT_EQ(one.out, many.out) << format << " with " << threads << " threads";
+    }
+  }
+}
+
+TEST(Cli, FailedWriteToStdoutIsAnError) {
+  // A full disk behind `sigscan ... > report.json` must not end in exit code 0.
+  struct FullDisk : std::streambuf {
+    int_type overflow(int_type) override { return traits_type::eof(); }
+  } full_disk;
+  const std::vector<std::vector<std::string>> commands = {
+      {"scan", "-r", demo_rules(), sample("benign_readme.txt")},
+      {"check", demo_rules()},
+      {"bench", "-r", demo_rules(), "--iterations", "1", sample("beacon.cfg")},
+      {"--version"},
+      {"--help"},
+  };
+  for (const auto& args : commands) {
+    std::ostream out(&full_disk);
+    std::ostringstream err;
+    EXPECT_EQ(cli::run(args, out, err), 2) << args.front();
+    EXPECT_NE(err.str().find("cannot write to stdout"), std::string::npos) << args.front();
+  }
+}
+
+#ifndef _WIN32
+TEST(Cli, HostileFileNamesCannotForgeOutput) {
+  test::TempDir dir;
+  // A real file name: clears the screen, then starts a new line that looks like a clean result.
+  const std::string name = "x\x1b[2J\nNo matches.\xC2\x9B\xE2\x80\xAE";
+  test::write_file(dir / name, "SIGSCAN-MARKER-ONE SIGSCAN-MARKER-TWO\n sigscan\\marker\\three");
+  test::write_file(dir / ("big" + name), std::string(5000, 'x'));
+  const auto r =
+      run_cli({"scan", "-r", demo_rules(), "--max-filesize", "4KB", dir.path().string()});
+  EXPECT_EQ(r.code, 1);
+  for (const std::string& text : {r.out, r.err}) {
+    EXPECT_EQ(text.find('\x1b'), std::string::npos);
+    EXPECT_EQ(text.find("\nNo matches."), std::string::npos);
+    EXPECT_EQ(text.find("\xC2\x9B"), std::string::npos);
+    EXPECT_EQ(text.find("\xE2\x80\xAE"), std::string::npos);
+  }
+  EXPECT_NE(r.out.find("x\\x1b[2J\\x0aNo matches.\\xc2\\x9b\\xe2\\x80\\xae"), std::string::npos);
+
+  test::write_file(dir / "rules\x1b[2J.sig", "rule ok { condition: true }");
+  const auto check = run_cli({"check", (dir / "rules\x1b[2J.sig").string()});
+  EXPECT_EQ(check.code, 0);
+  EXPECT_EQ(check.out.find('\x1b'), std::string::npos);
+}
+
+TEST(Cli, FoldersThatCannotBeReadAreNamed) {
+  if (::geteuid() == 0) {
+    GTEST_SKIP() << "root can read every directory";
+  }
+  namespace fs = std::filesystem;
+  test::TempDir dir;
+  test::write_file(dir / "locked/inner/hidden.txt", "h");
+  test::write_file(dir / "open.txt", "o");
+  fs::permissions(dir / "locked", fs::perms::none);
+  const auto bench = run_cli({"bench", "-r", demo_rules(), dir.path().string()});
+  const auto scan = run_cli({"scan", "-r", demo_rules(), "-f", "json", dir.path().string()});
+  const auto inner = run_cli({"scan", "-r", demo_rules(), (dir / "locked/inner").string()});
+  fs::permissions(dir / "locked", fs::perms::owner_all);
+  EXPECT_NE(bench.err.find("cannot list directory"), std::string::npos);
+  EXPECT_EQ(test::parse_json(scan.out)["errors"].arr().size(), 1U);
+  EXPECT_EQ(inner.code, 2);
+  EXPECT_NE(inner.err.find("cannot reach path"), std::string::npos);
+  EXPECT_EQ(inner.err.find("path not found"), std::string::npos);
+}
+
+TEST(Cli, ForceLeavesPermissionsOfPipesAndDevicesAlone) {
+  test::TempDir dir;
+  const std::string pipe = (dir / "pipe").string();
+  ASSERT_EQ(::mkfifo(pipe.c_str(), 0600), 0);
+  ASSERT_EQ(::chmod(pipe.c_str(), 0644), 0);
+  const int reader = ::open(pipe.c_str(), O_RDONLY | O_NONBLOCK);
+  ASSERT_GE(reader, 0);
+  const auto r = run_cli({"--log-level", "error", "scan", "-r", demo_rules(), "-o", pipe, "--force",
+                          sample("benign_readme.txt")});
+  ::close(reader);
+  EXPECT_EQ(r.code, 0) << r.err;
+  struct stat st{};
+  ASSERT_EQ(::stat(pipe.c_str(), &st), 0);
+  EXPECT_EQ(st.st_mode & 0777, 0644);
+}
+
+TEST(Cli, ForceRefusesToWriteThroughASymlink) {
+  test::TempDir dir;
+  test::write_file(dir / "victim.txt", "keep me");
+  std::filesystem::create_symlink(dir / "victim.txt", dir / "report.txt");
+  const auto r = run_cli({"scan", "-r", demo_rules(), "-o", (dir / "report.txt").string(),
+                          "--force", sample("benign_readme.txt")});
+  EXPECT_EQ(r.code, 2);
+  EXPECT_NE(r.err.find("refusing to write through a symlink"), std::string::npos);
+  EXPECT_EQ(test::read_file(dir / "victim.txt"), "keep me");
+}
+#endif
+
+TEST(Cli, SarifEscapesPathsAndReportsTruncation) {
+  test::TempDir dir;
+  test::write_file(dir / "a b#1.cfg", test::read_file(sample("beacon.cfg")));
+  test::write_file(dir / "c.txt", "x");
+  auto r = run_cli({"scan", "-r", demo_rules(), "-f", "sarif", dir.path().string()});
+  test::Json run = test::parse_json(r.out)["runs"][0];
+  const std::string uri =
+      run["results"][0]["locations"][0]["physicalLocation"]["artifactLocation"]["uri"].str();
+  EXPECT_EQ(uri.rfind("file:///", 0), 0U);
+  EXPECT_NE(uri.find("/a%20b%231.cfg"), std::string::npos);
+  EXPECT_TRUE(run["invocations"][0]["toolExecutionNotifications"].arr().empty());
+
+  r = run_cli({"scan", "-r", demo_rules(), "-f", "sarif", "--max-files", "1", dir.path().string()});
+  run = test::parse_json(r.out)["runs"][0];
+  const test::JsonArray& notes = run["invocations"][0]["toolExecutionNotifications"].arr();
+  ASSERT_EQ(notes.size(), 1U);
+  EXPECT_NE(notes[0]["message"]["text"].str().find("--max-files"), std::string::npos);
 }
 
 TEST(Cli, SkipGlobAndMaxFiles) {

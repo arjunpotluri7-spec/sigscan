@@ -17,6 +17,9 @@ TEST(Json, QuoteEscapesControlCharactersAndQuotes) {
 
 TEST(Json, QuoteKeepsValidUtf8AndReplacesInvalidBytes) {
   EXPECT_EQ(json_quote("caf\xC3\xA9"), "\"caf\xC3\xA9\"");
+  EXPECT_EQ(json_quote("\xC2\x9B"), "\"\\u009b\"");  // a control character in some terminals
+  EXPECT_EQ(json_quote("a\xE2\x80\xAEgpj"), "\"a\\u202egpj\"");  // reverses the text after it
+  EXPECT_EQ(json_quote("\xE2\x82\xAC"), "\"\xE2\x82\xAC\"");     // a euro sign is fine
   EXPECT_EQ(json_quote("bad\xFF"), "\"bad\\ufffd\"");
   EXPECT_EQ(json_quote("\xC3"), "\"\\ufffd\"");                        // truncated sequence
   EXPECT_EQ(json_quote("\xC0\xAF"), "\"\\ufffd\\ufffd\"");             // overlong encoding

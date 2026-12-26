@@ -1,15 +1,27 @@
 #include "sigscan/diagnostics.hpp"
 
 #include <algorithm>
+#include <cstddef>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "sigscan/ast.hpp"
+#include "sigscan/text_safety.hpp"
 
 namespace sigscan {
 
+void Diagnostic::set_source(std::string_view line) {
+  source_start = 0;
+  if (line.size() > kMaxSourceLine) {
+    const std::size_t col = loc.column == 0 ? 0 : loc.column - 1;
+    source_start = std::min(col - std::min(col, kMaxSourceLine / 2), line.size() - kMaxSourceLine);
+  }
+  source_line = std::string(line.substr(source_start, kMaxSourceLine));
+}
+
 std::string Diagnostic::format() const {
-  std::string out = loc.file;
+  std::string out = terminal_safe(loc.file);
   if (loc.line > 0) {
     out += ':';
     out += std::to_string(loc.line);
@@ -17,15 +29,19 @@ std::string Diagnostic::format() const {
     out += std::to_string(loc.column);
   }
   out += level == DiagLevel::Error ? ": error: " : ": warning: ";
-  out += message;
+  out += terminal_safe(message);
   if (!source_line.empty()) {
     out += '\n';
-    out += source_line;
+    const std::string shown = terminal_safe_same_width(source_line);
+    out += shown;
     out += '\n';
     // Reuse tabs from the source so the caret lines up in any tab width.
-    const std::size_t col = loc.column == 0 ? 0 : loc.column - 1;
-    for (std::size_t i = 0; i < col && i < source_line.size(); ++i) {
-      out += source_line[i] == '\t' ? '\t' : ' ';
+    const std::size_t col = loc.column <= source_start ? 0 : loc.column - 1 - source_start;
+    for (std::size_t i = 0; i < col && i < shown.size(); ++i) {
+      // Columns are bytes, but a UTF-8 character of several bytes takes one place on screen.
+      if ((static_cast<unsigned char>(shown[i]) & 0xC0U) != 0x80U) {
+        out += shown[i] == '\t' ? '\t' : ' ';
+      }
     }
     out += '^';
   }

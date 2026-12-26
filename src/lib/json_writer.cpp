@@ -9,50 +9,9 @@
 #include <string>
 #include <string_view>
 
+#include "sigscan/text_safety.hpp"
+
 namespace sigscan {
-namespace {
-
-// Length of the valid UTF-8 sequence starting at text[i], or 0 if it is invalid.
-std::size_t utf8_sequence_length(std::string_view text, std::size_t i) {
-  const auto b0 = static_cast<unsigned char>(text[i]);
-  std::size_t len = 0;
-  std::uint32_t min = 0;
-  std::uint32_t cp = 0;
-  if (b0 < 0x80) {
-    return 1;
-  }
-  if ((b0 & 0xE0U) == 0xC0U) {
-    len = 2;
-    min = 0x80;
-    cp = b0 & 0x1FU;
-  } else if ((b0 & 0xF0U) == 0xE0U) {
-    len = 3;
-    min = 0x800;
-    cp = b0 & 0x0FU;
-  } else if ((b0 & 0xF8U) == 0xF0U) {
-    len = 4;
-    min = 0x10000;
-    cp = b0 & 0x07U;
-  } else {
-    return 0;
-  }
-  if (i + len > text.size()) {
-    return 0;
-  }
-  for (std::size_t k = 1; k < len; ++k) {
-    const auto b = static_cast<unsigned char>(text[i + k]);
-    if ((b & 0xC0U) != 0x80U) {
-      return 0;
-    }
-    cp = (cp << 6U) | (b & 0x3FU);
-  }
-  if (cp < min || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) {
-    return 0;
-  }
-  return len;
-}
-
-}  // namespace
 
 std::string json_quote(std::string_view text) {
   static constexpr const char* kHex = "0123456789abcdef";
@@ -66,6 +25,18 @@ std::string json_quote(std::string_view text) {
       if (len == 0) {
         out += "\\ufffd";
         ++i;
+      } else if (printable_length(text, i) == 0) {
+        // Legal in JSON, but some terminals act on these (see text_safety.hpp), so escape them.
+        // They are all two or three bytes long, so the code point fits in \uXXXX.
+        std::uint32_t cp = len == 2 ? c & 0x1FU : c & 0x0FU;
+        for (std::size_t k = 1; k < len; ++k) {
+          cp = (cp << 6U) | (static_cast<unsigned char>(text[i + k]) & 0x3FU);
+        }
+        out += "\\u";
+        for (const std::uint32_t shift : {12U, 8U, 4U, 0U}) {
+          out += kHex[(cp >> shift) & 0x0FU];
+        }
+        i += len;
       } else {
         out.append(text.substr(i, len));
         i += len;

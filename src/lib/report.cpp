@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "sigscan/json_writer.hpp"
+#include "sigscan/text_safety.hpp"
 
 namespace sigscan {
 namespace {
@@ -212,7 +213,8 @@ void write_table(std::ostream& out, const ScanReport& report, const Ruleset& rul
     for (const FileResult& f : report.files) {
       for (const RuleMatch& m : f.matches) {
         const Rule& rule = rules[m.rule_index];
-        out << pad(severity_name(rule.severity), sev_w) << pad(rule.name, rule_w) << f.path << '\n';
+        out << pad(severity_name(rule.severity), sev_w) << pad(rule.name, rule_w)
+            << terminal_safe(f.path) << '\n';
         if (!rule.tags.empty()) {
           out << indent << "tags: " << join(rule.tags, ", ") << '\n';
         }
@@ -255,8 +257,8 @@ void write_table(std::ostream& out, const ScanReport& report, const Ruleset& rul
       out << "\nNot scanned:\n";
       printed_header = true;
     }
-    out << "  " << (f.status == FileStatus::Skipped ? "skipped " : "error   ") << f.path << ": "
-        << f.message << '\n';
+    out << "  " << (f.status == FileStatus::Skipped ? "skipped " : "error   ")
+        << terminal_safe(f.path) << ": " << f.message << '\n';
   }
   if (report.truncated) {
     out << "\nWarning: the --max-files limit was reached; some files were not scanned.\n";
@@ -478,6 +480,15 @@ void write_sarif(std::ostream& out, const ScanReport& report, const Ruleset& rul
     w.key("message");
     w.begin_object();
     w.field("text", f.path + ": " + f.message);
+    w.end_object();
+    w.end_object();
+  }
+  if (report.truncated) {
+    w.begin_object();
+    w.field("level", "warning");
+    w.key("message");
+    w.begin_object();
+    w.field("text", "the --max-files limit was reached; some files were not scanned");
     w.end_object();
     w.end_object();
   }

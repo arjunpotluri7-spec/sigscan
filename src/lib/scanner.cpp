@@ -75,35 +75,36 @@ FileResult Scanner::scan_file(const std::filesystem::path& path, std::string dis
   }
 }
 
-// Chunked scan with an overlap of (longest pattern - 1) bytes carried between buffers. The
-// automaton restarts on every buffer, and a hit is kept only if it ends past the region already
-// covered by the previous buffer. Any occurrence that ends inside the new bytes starts at most
-// (longest pattern - 1) bytes earlier, so it lies entirely inside the buffer and is verified
-// exactly once; occurrences ending earlier were already reported.
+// Chunked scan. The automaton restarts on every buffer, so each buffer starts with a copy of the
+// end of the previous one. A hit is reported in the first buffer that holds the whole pattern and
+// the ctx_bytes after it (needed for the snippet), and in no other: `covered` is how far earlier
+// buffers got and `ready` is how far this one gets, both measured by where a hit ends.
 FileResult Scanner::scan_stream(const ReadFn& read, std::string display_name) const {
   FileResult result;
   result.path = std::move(display_name);
   const Ruleset& rs = *ruleset_;
   const auto& patterns = rs.patterns();
-  std::vector<StringHits> hits(rs.strings().size());
+  std::vector<std::uint64_t> counts(rs.strings().size(), 0);
+  std::vector<std::vector<MatchRecord>> records(patterns.size());
 
-  const std::size_t overlap = rs.max_pattern_length() > 0 ? rs.max_pattern_length() - 1 : 0;
   const std::size_t chunk = options_.chunk_size;
   const std::size_t ctx_bytes = options_.snippet_context;
+  // A hit left for the next buffer ends less than ctx_bytes before the end of this one. It can
+  // start (longest pattern - 1) bytes before that, and its snippet ctx_bytes earlier still.
+  const std::size_t overlap =
+      (rs.max_pattern_length() > 0 ? rs.max_pattern_length() - 1 : 0) + (2 * ctx_bytes);
   std::vector<std::uint8_t> buffer;
   buffer.reserve(overlap + chunk);
   std::uint64_t base = 0;     // file offset of buffer[0]
-  std::uint64_t covered = 0;  // matches ending at or before this offset are already recorded
+  std::uint64_t covered = 0;  // hits ending at or before this offset are already recorded
   std::uint64_t total = 0;
 
-  for (;;) {
+  for (bool at_end = false; !at_end;) {
     const std::size_t keep = buffer.size();
     buffer.resize(keep + chunk);
-    const std::size_t n = read(std::span<std::uint8_t>(buffer).subspan(keep, chunk));
-    buffer.resize(keep + std::min(n, chunk));
-    if (n == 0) {
-      break;
-    }
+    const std::size_t n = std::min(read(std::span<std::uint8_t>(buffer).subspan(keep)), chunk);
+    buffer.resize(keep + n);
+    at_end = n == 0;
     total += n;
     if (total > options_.max_filesize) {
       result.status = FileStatus::Skipped;
@@ -113,19 +114,26 @@ FileResult Scanner::scan_stream(const ReadFn& read, std::string display_name) co
     }
 
     const std::span<const std::uint8_t> view(buffer);
+    const std::size_t wait = at_end ? 0 : std::min(ctx_bytes, view.size());
+    const std::uint64_t ready = base + view.size() - wait;
     rs.for_each_hit(view, [&](std::size_t pattern_id, std::size_t start) {
       const Pattern& p = patterns[pattern_id];
-      const std::uint64_t abs_start = base + start;
-      if (abs_start + p.size() <= covered) {
+      const std::uint64_t hit_end = base + start + p.size();
+      if (hit_end <= covered || hit_end > ready) {
         return;
       }
-      StringHits& h = hits[p.string_id];
-      ++h.count;
-      if (h.matches.size() >= options_.max_matches_per_string) {
+      // With `ascii wide`, both forms can match at one offset. That is one occurrence, and the
+      // ascii form (always the first pattern of the string) is the one that counts it.
+      const auto& forms = rs.strings()[p.string_id].pattern_ids;
+      if (pattern_id != forms.front() && patterns[forms.front()].matches_at(view, start)) {
+        return;
+      }
+      ++counts[p.string_id];
+      if (records[pattern_id].size() >= options_.max_matches_per_string) {
         return;
       }
       MatchRecord m;
-      m.offset = abs_start;
+      m.offset = base + start;
       m.length = static_cast<std::uint32_t>(p.size());
       const std::size_t ctx_start = start >= ctx_bytes ? start - ctx_bytes : 0;
       const std::size_t ctx_end =
@@ -133,10 +141,10 @@ FileResult Scanner::scan_stream(const ReadFn& read, std::string display_name) co
       m.context.assign(view.begin() + static_cast<std::ptrdiff_t>(ctx_start),
                        view.begin() + static_cast<std::ptrdiff_t>(ctx_end));
       m.context_offset = base + ctx_start;
-      h.matches.push_back(std::move(m));
+      records[pattern_id].push_back(std::move(m));
     });
 
-    covered = base + buffer.size();
+    covered = ready;
     if (buffer.size() > overlap) {
       const std::size_t drop = buffer.size() - overlap;
       buffer.erase(buffer.begin(), buffer.begin() + static_cast<std::ptrdiff_t>(drop));
@@ -145,16 +153,21 @@ FileResult Scanner::scan_stream(const ReadFn& read, std::string display_name) co
   }
   result.size = total;
 
-  // ascii and wide forms of one string can both match at the same offset; count it once.
-  for (StringHits& h : hits) {
-    std::stable_sort(
-        h.matches.begin(), h.matches.end(),
-        [](const MatchRecord& a, const MatchRecord& b) { return a.offset < b.offset; });
-    const auto last = std::unique(
-        h.matches.begin(), h.matches.end(),
-        [](const MatchRecord& a, const MatchRecord& b) { return a.offset == b.offset; });
-    h.count -= static_cast<std::uint64_t>(std::distance(last, h.matches.end()));
-    h.matches.erase(last, h.matches.end());
+  // Each pattern's hits are already in offset order. Put the forms of a string together and keep
+  // the first ones by offset.
+  std::vector<StringHits> hits(rs.strings().size());
+  for (std::size_t s = 0; s < hits.size(); ++s) {
+    StringHits& h = hits[s];
+    h.count = counts[s];
+    for (const std::size_t pattern_id : rs.strings()[s].pattern_ids) {
+      std::move(records[pattern_id].begin(), records[pattern_id].end(),
+                std::back_inserter(h.matches));
+    }
+    std::sort(h.matches.begin(), h.matches.end(),
+              [](const MatchRecord& a, const MatchRecord& b) { return a.offset < b.offset; });
+    if (h.matches.size() > options_.max_matches_per_string) {
+      h.matches.resize(options_.max_matches_per_string);
+    }
   }
 
   const auto& rules = rs.rules();

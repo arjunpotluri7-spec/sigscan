@@ -26,6 +26,7 @@
 #include "sigscan/report.hpp"
 #include "sigscan/ruleset.hpp"
 #include "sigscan/scanner.hpp"
+#include "sigscan/text_safety.hpp"
 #include "sigscan/walker.hpp"
 #include "sigscan/worker_pool.hpp"
 
@@ -67,7 +68,7 @@ Global options:
 Exit codes:
   0  ran fine, no match at or above --fail-on
   1  at least one match at or above --fail-on
-  2  usage, configuration, rule or input error
+  2  usage, configuration, rule, input or output error
 )";
 
 constexpr const char* kScanHelp = R"(Usage: sigscan scan -r RULES [-r RULES ...] PATH... [options]
@@ -367,7 +368,12 @@ std::optional<std::string> write_report_file(const std::string& path, const std:
     }
     return "cannot open for writing: " + std::generic_category().message(e);
   }
-  (void)::fchmod(fd, 0600);
+  // Only a real file gets private permissions. With --force the path can also be a device or a
+  // pipe: as root, `-o /dev/null --force` would otherwise lock everyone else out of /dev/null.
+  struct stat st{};
+  if (::fstat(fd, &st) == 0 && S_ISREG(st.st_mode)) {
+    (void)::fchmod(fd, 0600);
+  }
   std::size_t written = 0;
   while (written < content.size()) {
     const ssize_t n = ::write(fd, content.data() + written, content.size() - written);
@@ -587,7 +593,7 @@ int cmd_scan(const std::vector<std::string>& args, std::ostream& out, std::ostre
   for (const std::string& p : s.paths) {
     std::error_code ec;
     if (!fs::exists(p, ec)) {
-      log.error("path not found", {{"path", p}});
+      log.error(ec ? "cannot reach path: " + ec.message() : "path not found", {{"path", p}});
       return kExitUsage;
     }
   }
@@ -610,7 +616,8 @@ int cmd_scan(const std::vector<std::string>& args, std::ostream& out, std::ostre
   }
   log.debug("walk complete", {{"files", std::to_string(walked.files.size())},
                               {"skipped_symlinks", std::to_string(walked.skipped_symlinks)},
-                              {"skipped_by_glob", std::to_string(walked.skipped_by_glob)}});
+                              {"skipped_by_glob", std::to_string(walked.skipped_by_glob)},
+                              {"skipped_special", std::to_string(walked.skipped_special)}});
 
   ScanOptions options;
   options.max_filesize = s.max_filesize;
@@ -642,6 +649,9 @@ int cmd_scan(const std::vector<std::string>& args, std::ostream& out, std::ostre
   }
 
   std::ostringstream rendered;
+  // By default a string stream that runs out of memory just stops growing, which would write half
+  // a report as if it were whole. This makes it throw instead.
+  rendered.exceptions(std::ios::badbit);
   if (s.format == "json") {
     write_json(rendered, report, *rules->ruleset, s.show_strings);
   } else if (s.format == "sarif") {
@@ -696,7 +706,7 @@ int cmd_check(const std::vector<std::string>& args, std::ostream& out, std::ostr
     const std::size_t before = builder.rule_count();
     const bool ok = builder.add_file(f);
     const std::size_t added = builder.rule_count() - before;
-    per_file.push_back(f + (ok ? ": ok, " : ": errors, ") + std::to_string(added) +
+    per_file.push_back(terminal_safe(f) + (ok ? ": ok, " : ": errors, ") + std::to_string(added) +
                        (added == 1 ? " rule" : " rules"));
   }
   CompileResult compiled = builder.compile();
@@ -755,7 +765,7 @@ int cmd_bench(const std::vector<std::string>& args, std::ostream& out, std::ostr
   for (const std::string& p : paths) {
     std::error_code ec;
     if (!fs::exists(p, ec)) {
-      log.error("path not found", {{"path", p}});
+      log.error(ec ? "cannot reach path: " + ec.message() : "path not found", {{"path", p}});
       return kExitUsage;
     }
   }
@@ -767,6 +777,9 @@ int cmd_bench(const std::vector<std::string>& args, std::ostream& out, std::ostr
 
   std::vector<fs::path> roots(paths.begin(), paths.end());
   const WalkResult walked = collect_files(roots, WalkOptions{});
+  for (const WalkError& e : walked.errors) {
+    log.warn("not included", {{"path", e.path}, {"reason", e.message}});
+  }
   std::vector<std::vector<std::uint8_t>> buffers;
   std::uint64_t total_bytes = 0;
   for (const WalkEntry& entry : walked.files) {
@@ -854,10 +867,8 @@ int cmd_bench(const std::vector<std::string>& args, std::ostream& out, std::ostr
   return kExitOk;
 }
 
-}  // namespace
-
-int run(const std::vector<std::string>& args, std::ostream& out, std::ostream& err) {
-  Logger log(err, LogLevel::Info, LogFormat::Text);
+int dispatch(const std::vector<std::string>& args, std::ostream& out, std::ostream& err,
+             Logger& log) {
   try {
     const Globals g = extract_globals(args);
     log.set_level(g.level);
@@ -901,6 +912,20 @@ int run(const std::vector<std::string>& args, std::ostream& out, std::ostream& e
     log.error(std::string("internal error: ") + e.what());
     return kExitUsage;
   }
+}
+
+}  // namespace
+
+int run(const std::vector<std::string>& args, std::ostream& out, std::ostream& err) {
+  Logger log(err, LogLevel::Info, LogFormat::Text);
+  const int code = dispatch(args, out, err, log);
+  out.flush();
+  if (!out) {
+    // A full disk behind `sigscan ... > report.json`: the caller must not see "all fine".
+    log.error("cannot write to stdout");
+    return kExitUsage;
+  }
+  return code;
 }
 
 }  // namespace sigscan::cli

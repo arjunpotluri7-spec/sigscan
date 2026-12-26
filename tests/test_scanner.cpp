@@ -206,6 +206,56 @@ TEST(Scanner, OffsetCapKeepsCountsExact) {
   EXPECT_EQ(r.matches[0].strings[0].hits.matches.size(), 10U);
 }
 
+TEST(Scanner, AsciiWideCountStaysExactPastTheOffsetCap) {
+  // In UTF-16 text a one-letter `ascii wide` string matches both ways at every letter. Each
+  // offset is one occurrence, also after the stored offsets have run out.
+  const auto rs = compile_or_fail("rule r { strings: $a = \"e\" ascii wide condition: #a == 30 }");
+  ASSERT_NE(rs, nullptr);
+  for (const std::size_t chunk : {std::size_t{1}, std::size_t{7}, std::size_t{4096}}) {
+    ScanOptions options;
+    options.max_matches_per_string = 10;
+    options.chunk_size = chunk;
+    const FileResult r = scan_text(rs, utf16(std::string(30, 'e')), options);
+    ASSERT_EQ(r.matches.size(), 1U) << "chunk " << chunk;
+    const StringHits& hits = r.matches[0].strings[0].hits;
+    EXPECT_EQ(hits.count, 30U);
+    ASSERT_EQ(hits.matches.size(), 10U);
+    for (std::size_t i = 0; i < hits.matches.size(); ++i) {
+      EXPECT_EQ(hits.matches[i].offset, 2 * i);
+    }
+  }
+}
+
+TEST(Scanner, SnippetsDoNotDependOnChunkSize) {
+  const auto rs = compile_or_fail(R"(rule r { strings:
+      $a = "KEY"
+      $w = "KEY" wide
+      $h = { 30 ?? 32 }
+    condition: any of them })");
+  ASSERT_NE(rs, nullptr);
+  const std::string data = "KEY0123456789KEYabcdefghij" + utf16("..KEY..") + "0x2KEY";
+  const FileResult whole = scan_text(rs, data);
+  ASSERT_EQ(whole.matches.size(), 1U);
+  for (std::size_t chunk = 1; chunk <= data.size() + 1; ++chunk) {
+    ScanOptions options;
+    options.chunk_size = chunk;
+    const FileResult r = scan_text(rs, data, options);
+    ASSERT_EQ(r.matches.size(), 1U) << "chunk " << chunk;
+    ASSERT_EQ(r.matches[0].strings.size(), 3U) << "chunk " << chunk;
+    for (std::size_t s = 0; s < 3; ++s) {
+      const auto& want = whole.matches[0].strings[s].hits;
+      const auto& got = r.matches[0].strings[s].hits;
+      EXPECT_EQ(got.count, want.count) << "chunk " << chunk;
+      ASSERT_EQ(got.matches.size(), want.matches.size()) << "chunk " << chunk;
+      for (std::size_t i = 0; i < want.matches.size(); ++i) {
+        EXPECT_EQ(got.matches[i].offset, want.matches[i].offset) << "chunk " << chunk;
+        EXPECT_EQ(got.matches[i].context, want.matches[i].context) << "chunk " << chunk;
+        EXPECT_EQ(got.matches[i].context_offset, want.matches[i].context_offset);
+      }
+    }
+  }
+}
+
 TEST(Scanner, SnippetsCarryContext) {
   const auto rs = compile_or_fail("rule r { strings: $a = \"KEY\" condition: $a }");
   ASSERT_NE(rs, nullptr);

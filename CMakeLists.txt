@@ -54,6 +54,7 @@ add_library(sigscan_lib STATIC
   src/lib/report.cpp
   src/lib/ruleset.cpp
   src/lib/scanner.cpp
+  src/lib/text_safety.cpp
   src/lib/walker.cpp
   src/lib/worker_pool.cpp
 )

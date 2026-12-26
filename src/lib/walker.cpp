@@ -7,6 +7,7 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <utility>
 #include <vector>
 
 namespace sigscan {
@@ -27,8 +28,11 @@ bool glob_match(std::string_view pattern, std::string_view text) {
       if (double_star) {
         const std::size_t k = i + 2;
         v = ok[k][j] != 0 || (more && ok[i][j + 1] != 0);
-        if (!v && k < m && pattern[k] == '/') {
-          v = ok[k + 1][j] != 0;  // "**/" also matches zero directories
+        // "**/" also matches zero directories, but only at the start of a path segment:
+        // "**/tmp" must match "tmp" and "a/tmp", not "mytmp".
+        const bool segment_start = j == 0 || text[j - 1] == '/';
+        if (!v && segment_start && k < m && pattern[k] == '/') {
+          v = ok[k + 1][j] != 0;
         }
       } else if (pattern[i] == '*') {
         v = ok[i + 1][j] != 0 || (more && text[j] != '/' && ok[i][j + 1] != 0);
@@ -52,21 +56,34 @@ bool skipped_by_glob(const std::vector<std::string>& globs, const std::string& r
   });
 }
 
+// Why a directory cannot be listed, or an empty string if it can. The recursive iterator skips
+// such directories without a word, which would make "No matches" look like "nothing there".
+std::string listing_problem(const fs::path& directory) {
+  std::error_code ec;
+  const fs::directory_iterator probe(directory, ec);
+  return ec ? "cannot list directory: " + ec.message() : std::string();
+}
+
 }  // namespace
 
 WalkResult collect_files(const std::vector<fs::path>& roots, const WalkOptions& options) {
   WalkResult result;
   std::set<std::string> seen;
   auto add = [&](const fs::path& path, bool named) {
+    std::string display = path.generic_string();
+    if (seen.contains(display)) {
+      return true;
+    }
     if (result.files.size() >= options.max_files) {
       result.truncated = true;
       return false;
     }
-    std::string display = path.generic_string();
-    if (seen.insert(display).second) {
-      result.files.push_back(WalkEntry{path, std::move(display), named});
-    }
+    seen.insert(display);
+    result.files.push_back(WalkEntry{path, std::move(display), named});
     return true;
+  };
+  auto fail = [&](const fs::path& path, std::string message) {
+    result.errors.push_back(WalkError{path.generic_string(), std::move(message)});
   };
 
   for (const fs::path& root : roots) {
@@ -76,7 +93,8 @@ WalkResult collect_files(const std::vector<fs::path>& roots, const WalkOptions& 
     std::error_code ec;
     const fs::file_status status = fs::status(root, ec);
     if (ec || !fs::exists(status)) {
-      result.errors.push_back(WalkError{root.generic_string(), "path not found"});
+      const bool missing = !ec || status.type() == fs::file_type::not_found;
+      fail(root, missing ? "path not found" : "cannot reach path: " + ec.message());
       continue;
     }
     if (!fs::is_directory(status)) {
@@ -84,21 +102,23 @@ WalkResult collect_files(const std::vector<fs::path>& roots, const WalkOptions& 
         add(root, true);
       } else {
         ++result.skipped_special;
-        result.errors.push_back(WalkError{root.generic_string(), "not a regular file"});
+        fail(root, "not a regular file");
       }
       continue;
     }
 
-    fs::recursive_directory_iterator it(root, fs::directory_options::skip_permission_denied, ec);
-    if (ec) {
-      result.errors.push_back(WalkError{root.generic_string(), ec.message()});
+    if (std::string problem = listing_problem(root); !problem.empty()) {
+      fail(root, std::move(problem));
       continue;
     }
-    for (const fs::recursive_directory_iterator end; it != end; it.increment(ec)) {
-      if (ec) {
-        result.errors.push_back(WalkError{root.generic_string(), ec.message()});
-        break;
-      }
+    fs::recursive_directory_iterator it(root, fs::directory_options::skip_permission_denied, ec);
+    if (ec) {
+      fail(root, ec.message());
+      continue;
+    }
+
+    // Handles the entry `it` points at. Returns false once the file limit is reached.
+    auto visit = [&] {
       const fs::directory_entry& entry = *it;
       const fs::path& path = entry.path();
       const std::string relative = path.lexically_relative(root).generic_string();
@@ -110,27 +130,38 @@ WalkResult collect_files(const std::vector<fs::path>& roots, const WalkOptions& 
         if (!is_link && entry.is_directory(entry_ec)) {
           it.disable_recursion_pending();
         }
-        continue;
+        return true;
       }
       if (is_link) {
         // Directory symlinks are never followed (the iterator does not descend into them).
         if (!options.follow_symlinks || !entry.is_regular_file(entry_ec)) {
           ++result.skipped_symlinks;
-          continue;
+          return true;
         }
-        if (!add(path, false)) {
-          break;
-        }
-        continue;
+        return add(path, false);
       }
       if (entry.is_directory(entry_ec)) {
-        continue;
+        if (std::string problem = listing_problem(path); !problem.empty()) {
+          fail(path, std::move(problem));
+          it.disable_recursion_pending();
+        }
+        return true;
       }
       if (!entry.is_regular_file(entry_ec)) {
-        ++result.skipped_special;
-        continue;
+        if (entry_ec) {
+          fail(path, "cannot stat: " + entry_ec.message());
+        } else {
+          ++result.skipped_special;
+        }
+        return true;
       }
-      if (!add(path, false)) {
+      return add(path, false);
+    };
+    while (it != fs::recursive_directory_iterator() && visit()) {
+      it.increment(ec);
+      // On an error the iterator jumps to the end, so check here or the error is lost.
+      if (ec) {
+        fail(root, "directory walk stopped early: " + ec.message());
         break;
       }
     }
@@ -138,6 +169,14 @@ WalkResult collect_files(const std::vector<fs::path>& roots, const WalkOptions& 
 
   std::sort(result.files.begin(), result.files.end(),
             [](const WalkEntry& a, const WalkEntry& b) { return a.display < b.display; });
+  std::sort(result.errors.begin(), result.errors.end(),
+            [](const WalkError& a, const WalkError& b) { return a.path < b.path; });
+  // Overlapping roots (`sigscan scan dir dir`) meet the same problem twice; report it once.
+  const auto last = std::unique(result.errors.begin(), result.errors.end(),
+                                [](const WalkError& a, const WalkError& b) {
+                                  return a.path == b.path && a.message == b.message;
+                                });
+  result.errors.erase(last, result.errors.end());
   return result;
 }
 

@@ -7,6 +7,7 @@
 #include <string_view>
 
 #include "sigscan/json_writer.hpp"
+#include "sigscan/text_safety.hpp"
 
 namespace sigscan {
 namespace {
@@ -26,7 +27,8 @@ const char* level_name(LogLevel level) {
 }
 
 bool needs_quotes(std::string_view value) {
-  return value.empty() || value.find_first_of(" \t\"=\n") != std::string_view::npos;
+  return value.empty() || value.find_first_of(" \t\"=\n") != std::string_view::npos ||
+         terminal_safe(value) != value;
 }
 
 }  // namespace
@@ -72,7 +74,7 @@ void Logger::log(LogLevel level, std::string_view message, const LogFields& fiel
     }
     line += '}';
   } else {
-    line = std::string("sigscan: ") + level_name(level) + ": " + std::string(message);
+    line = std::string("sigscan: ") + level_name(level) + ": " + terminal_safe(message);
     for (const auto& [key, value] : fields) {
       line += " " + key + "=" + (needs_quotes(value) ? json_quote(value) : value);
     }

@@ -10,7 +10,10 @@
 namespace sigscan {
 
 inline constexpr std::size_t kMaxConditionDepth = 64;
-inline constexpr std::size_t kMaxDiagnosticsPerFile = 50;
+inline constexpr std::size_t kMaxErrorsPerFile = 50;
+// `them` and `$prefix*` are short to write but stand for many strings. This caps what all sets in
+// one file may add up to; without it a 100 KB file could use a gigabyte just to be parsed.
+inline constexpr std::size_t kMaxSetSizePerFile = 1'000'000;
 
 struct ParseOutput {
   std::vector<Rule> rules;  // only rules that parsed without errors

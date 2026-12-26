@@ -157,6 +157,14 @@ TEST(Parser, ErrorFormatHasFileLineColumnAndCaret) {
             "         ^");
 }
 
+TEST(Parser, CaretLinesUpAfterNonAsciiText) {
+  // e-acute is two bytes but one place on screen; the column in the message still counts bytes.
+  EXPECT_EQ(first_error("/* \xC3\xA9\xC3\xA9 */ oops"),
+            "t.sig:1:12: error: expected 'rule' but found 'oops'\n"
+            "/* \xC3\xA9\xC3\xA9 */ oops\n"
+            "         ^");
+}
+
 TEST(Parser, UnknownIdentifierInCondition) {
   EXPECT_EQ(first_error("rule r { condition: foo }"),
             "t.sig:1:21: error: unknown identifier 'foo'\n"
@@ -235,6 +243,31 @@ TEST(Parser, StringDefinitionErrors) {
             std::string::npos);
 }
 
+TEST(Parser, MissingPunctuationIsNamedWithItsLocation) {
+  const std::vector<std::pair<std::string, std::string>> cases = {
+      {"rule r { meta a = 1 condition: true }", "1:15: error: expected ':' after 'meta'"},
+      {"rule r { strings $a = \"a\" condition: $a }", "1:18: error: expected ':' after 'strings'"},
+      {"rule r { condition true }", "1:20: error: expected ':' after 'condition'"},
+      {"rule r { meta: a 1 condition: true }", "1:18: error: expected '=' after meta key 'a'"},
+      {"rule r { meta: } ", "1:16: error: expected a meta entry such as author = \"name\""},
+      {"rule r { meta: rule = 1 condition: true }",
+       "1:16: error: 'rule' is a reserved word and cannot be used as a meta key"},
+      {"rule r { strings: $a \"a\" condition: $a }", "1:22: error: expected '=' after '$a'"},
+      {wrap("  $a = \"a\"", "$a in 0..5"), "5:9: error: expected '(' to start a range"},
+      {wrap("  $a = \"a\"", "$a in (0 5)"), "5:12: error: expected '..' in range"},
+      {wrap("  $a = \"a\"", "$a in (0..5"), "6:1: error: expected ')' to close the range"},
+      {wrap("  $a = \"a\"", "any of (them)"), "5:11: error: expected a string identifier in set"},
+      {wrap("  $a = \"a\"", "any of ($a $a)"), "5:14: error: expected ',' or ')' in string set"},
+      {wrap("  $a = \"a\"", "#a > $a"), "5:8: error: expected a count but found '$a'"},
+      {wrap("  $a = \"a\"", "filesize > $a"), "5:14: error: expected a size such as 5MB"},
+      {wrap("  $a = \"a\"", "$a in ($a..5)"), "5:10: error: expected a range start"},
+      {wrap("  $a = \"a\"", "$a in (0..$a)"), "5:13: error: expected a range end"},
+  };
+  for (const auto& [src, want] : cases) {
+    EXPECT_NE(first_error(src).find(want), std::string::npos) << first_error(src);
+  }
+}
+
 TEST(Parser, AllWildcardHexStringIsRejected) {
   EXPECT_EQ(first_error(wrap("  $w = { ?? ?? ?? }", "$w")),
             "t.sig:3:8: error: hex string '$w' contains only wildcards; at least one literal "
@@ -290,8 +323,11 @@ TEST(Parser, NestingDepthIsLimited) {
   }
   EXPECT_NE(first_error("rule r { condition: " + nots + "true }").find("nested too deeply"),
             std::string::npos);
-  const std::string ok = std::string(30, '(') + "true" + std::string(30, ')');
-  EXPECT_EQ(parse("rule r { condition: " + ok + " }").rules.size(), 1U);
+  auto levels = [](std::size_t n) {
+    return "rule r { condition: " + std::string(n, '(') + "true" + std::string(n, ')') + " }";
+  };
+  EXPECT_EQ(parse(levels(64)).rules.size(), 1U);
+  EXPECT_EQ(parse(levels(65)).rules.size(), 0U);
 }
 
 TEST(Parser, UnusedStringIsAWarningNotAnError) {
@@ -303,6 +339,84 @@ TEST(Parser, UnusedStringIsAWarningNotAnError) {
             "t.sig:4:3: warning: string '$b' in rule 'r' is not used in the condition\n"
             "  $b = \"b\"\n"
             "  ^");
+}
+
+TEST(Parser, WarningsNeverRejectAFile) {
+  std::string src;
+  for (int i = 0; i < 60; ++i) {
+    src += "rule r" + std::to_string(i) +
+           " { strings: $used = \"abc\" $extra = \"xyz\" condition: $used }\n";
+  }
+  const ParseOutput out = parse(src);
+  EXPECT_EQ(out.rules.size(), 60U);
+  EXPECT_EQ(count_level(out.diagnostics, DiagLevel::Error), 0U);
+  EXPECT_EQ(count_level(out.diagnostics, DiagLevel::Warning), 60U);
+}
+
+TEST(Parser, StopsAfterFiftyErrors) {
+  std::string src;
+  for (int i = 0; i < 80; ++i) {
+    src += "rule r" + std::to_string(i) + " { condition: nope }\n";
+  }
+  const ParseOutput out = parse(src);
+  ASSERT_EQ(out.diagnostics.size(), 51U);
+  EXPECT_EQ(out.diagnostics.back().message, "too many errors; stopping after 50");
+}
+
+TEST(Parser, SetsInOneFileHaveATotalSizeLimit) {
+  // 2,000 strings named by "$*" 1,000 times: a 25 KB file that stands for 2 million entries.
+  std::string src = "rule r { strings:\n";
+  for (int i = 0; i < 2000; ++i) {
+    src += "$s" + std::to_string(i) + "=\"ab\"\n";
+  }
+  src += "condition: any of (";
+  for (int i = 0; i < 1000; ++i) {
+    src += "$*,";
+  }
+  src += "$*) }";
+  EXPECT_NE(first_error(src).find("string sets in this file add up to more than 1000000 strings"),
+            std::string::npos);
+}
+
+TEST(Parser, LongSourceLinesAreCutAroundTheProblem) {
+  // Everything on one 9 KB line. Without a cut, every warning would carry its own copy of it.
+  std::string src = "rule r { strings:";
+  for (int i = 0; i < 500; ++i) {
+    src += " $s" + std::to_string(1000 + i) + " = \"abc\"";
+  }
+  src += " condition: $s1000 }";
+  const ParseOutput out = parse(src);
+  ASSERT_EQ(out.diagnostics.size(), 499U);
+  for (const Diagnostic& d : out.diagnostics) {
+    ASSERT_LE(d.source_line.size(), 200U);
+    const std::string text = d.format();
+    const std::size_t line = text.find('\n') + 1;
+    const std::size_t caret_line = text.find('\n', line) + 1;
+    const std::size_t caret = text.find('^', caret_line) - caret_line;
+    // The message names the string; the caret must point at the same name.
+    const std::string name = text.substr(text.find("'$") + 1, 6);
+    ASSERT_EQ(text.substr(line + caret, 6), name);
+  }
+
+  RulesetBuilder builder;
+  const std::string rule = "rule same { condition: true } ";
+  std::string repeated;
+  for (int i = 0; i < 100; ++i) {
+    repeated += rule;
+  }
+  builder.add_source(repeated, "dup.sig");
+  ASSERT_EQ(builder.diagnostics().size(), 51U);  // 50 duplicates, then "too many"
+  EXPECT_LE(builder.diagnostics().front().source_line.size(), 200U);
+  EXPECT_EQ(builder.diagnostics().back().message, "too many duplicate rule names; stopping");
+}
+
+TEST(Parser, DiagnosticsNeverPrintRawControlCharacters) {
+  // ESC [ 2 J clears the screen; a rule file must not be able to send it through an error.
+  const std::string text =
+      first_error("rule r { meta: severity = \"\x1b[2J\" \x1b condition: true }");
+  EXPECT_EQ(text.find('\x1b'), std::string::npos);
+  EXPECT_NE(text.find("invalid severity '\\x1b[2J'"), std::string::npos);
+  EXPECT_NE(text.find("\"?[2J\""), std::string::npos);
 }
 
 TEST(Parser, RecoversAndReportsSeveralErrors) {

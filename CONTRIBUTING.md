@@ -5,7 +5,7 @@ small, readable and safe are very welcome.
 
 ## Development setup
 
-You need a C++20 compiler (clang 16+ or GCC 12+), Ninja and Python 3. CMake, clang-format and
+You need a recent C++20 compiler (CI uses clang on Ubuntu and macOS, and GCC on Ubuntu), Ninja and Python 3. CMake, clang-format and
 clang-tidy are pinned in `tools/requirements.txt`; install them into a local virtual environment:
 
 ```bash
@@ -31,7 +31,8 @@ cmake --preset fuzz && cmake --build --preset fuzz --target fuzz_rule_parser fuz
 ./build/fuzz/fuzz/fuzz_rule_parser -max_total_time=60 -dict=fuzz/rules.dict fuzz/corpus/rule_parser
 ```
 
-CI runs all of the above on Ubuntu and macOS (see `.github/workflows/ci.yml`).
+CI builds and runs the tests on Ubuntu and macOS, and runs the sanitizers, the fuzzers, the GCC
+build and the linters on Ubuntu (see `.github/workflows/ci.yml`).
 
 ## Style
 

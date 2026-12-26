@@ -7,6 +7,11 @@
 #include "sigscan/walker.hpp"
 #include "test_util.hpp"
 
+#ifndef _WIN32
+#include <sys/resource.h>
+#include <unistd.h>
+#endif
+
 namespace sigscan {
 namespace {
 
@@ -36,6 +41,16 @@ TEST(Glob, StarsQuestionMarksAndDoubleStars) {
   EXPECT_TRUE(glob_match("a*b*c", "aXXbYYc"));
   EXPECT_FALSE(glob_match("a*b*c", "aXXbYY"));
   EXPECT_TRUE(glob_match("", ""));
+}
+
+TEST(Glob, DoubleStarSlashOnlyMatchesWholeSegments) {
+  EXPECT_TRUE(glob_match("**/tmp", "tmp"));
+  EXPECT_TRUE(glob_match("**/tmp", "a/b/tmp"));
+  EXPECT_FALSE(glob_match("**/tmp", "mytmp"));
+  EXPECT_FALSE(glob_match("**/tmp", "a/mytmp"));
+  EXPECT_TRUE(glob_match("src/**/x.c", "src/x.c"));
+  EXPECT_TRUE(glob_match("src/**/x.c", "src/a/b/x.c"));
+  EXPECT_FALSE(glob_match("src/**/x.c", "src/max.c"));
 }
 
 TEST(Walker, RecursesAndSortsDeterministically) {
@@ -102,6 +117,66 @@ TEST(Walker, MaxFilesTruncates) {
   EXPECT_EQ(r.files.size(), 3U);
   EXPECT_TRUE(r.truncated);
 }
+
+TEST(Walker, NamingAFileTwiceDoesNotCountTowardsMaxFiles) {
+  test::TempDir dir;
+  test::write_file(dir / "one.txt", "1");
+  WalkOptions options;
+  options.max_files = 1;
+  const WalkResult r = collect_files({dir / "one.txt", dir / "one.txt"}, options);
+  EXPECT_EQ(r.files.size(), 1U);
+  EXPECT_FALSE(r.truncated);
+}
+
+#ifndef _WIN32
+TEST(Walker, UnreadableDirectoriesAreReported) {
+  if (::geteuid() == 0) {
+    GTEST_SKIP() << "root can read every directory";
+  }
+  test::TempDir dir;
+  test::write_file(dir / "tree/locked/hidden.txt", "h");
+  test::write_file(dir / "tree/open.txt", "o");
+  fs::permissions(dir / "tree/locked", fs::perms::none);
+  const WalkResult inside = collect_files({dir / "tree"}, WalkOptions{});
+  const WalkResult twice = collect_files({dir / "tree", dir / "tree"}, WalkOptions{});
+  const WalkResult named = collect_files({dir / "tree/locked"}, WalkOptions{});
+  fs::permissions(dir / "tree/locked", fs::perms::owner_all);
+
+  EXPECT_EQ(relative_names(inside, dir / "tree"), (std::vector<std::string>{"open.txt"}));
+  ASSERT_EQ(inside.errors.size(), 1U);
+  EXPECT_EQ(inside.errors[0].path, (dir / "tree/locked").generic_string());
+  EXPECT_NE(inside.errors[0].message.find("cannot list directory"), std::string::npos);
+  EXPECT_EQ(named.errors.size(), 1U);
+  EXPECT_EQ(twice.errors.size(), 1U);  // the same problem is reported once
+}
+
+TEST(Walker, FoldersNestedTooDeepToOpenAreReported) {
+  // The walk keeps one open file per level, so deep nesting runs into the open-file limit. A file
+  // hidden down there must show up as "could not look", never as silence.
+#if defined(__has_feature)
+#if __has_feature(undefined_behavior_sanitizer)
+  // UBSan itself needs a spare file descriptor to check virtual calls and reports a false error
+  // when there is none left. The plain builds run this test.
+  GTEST_SKIP() << "UBSan cannot run without spare file descriptors";
+#endif
+#endif
+  test::TempDir dir;
+  fs::path deep = dir / "tree";
+  for (int i = 0; i < 80; ++i) {
+    deep /= "d";
+  }
+  test::write_file(deep / "hidden.txt", "h");
+  struct rlimit old{};
+  ASSERT_EQ(::getrlimit(RLIMIT_NOFILE, &old), 0);
+  struct rlimit low = old;
+  low.rlim_cur = 40;
+  ASSERT_EQ(::setrlimit(RLIMIT_NOFILE, &low), 0);
+  const WalkResult r = collect_files({dir / "tree"}, WalkOptions{});
+  ::setrlimit(RLIMIT_NOFILE, &old);
+  EXPECT_TRUE(r.files.empty());
+  EXPECT_EQ(r.errors.size(), 1U);
+}
+#endif
 
 TEST(Walker, NamedFilesAndMissingPaths) {
   test::TempDir dir;
