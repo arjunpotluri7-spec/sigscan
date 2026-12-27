@@ -116,6 +116,12 @@ TEST(Lexer, HexStringErrors) {
   EXPECT_EQ(first_error("$a = { 4 }").text, "hex bytes need two digits");
   EXPECT_EQ(first_error("$a = { 4D").text, "unterminated hex string (missing '}')");
   EXPECT_EQ(first_error("$a = { }").text, "empty hex string");
+  std::string huge = "$a = {";
+  for (int i = 0; i < 4097; ++i) {
+    huge += " 41";
+  }
+  EXPECT_EQ(first_error(huge + " }").text, "hex string is longer than 4096 bytes");
+  EXPECT_EQ(first_error("$a = { zz }").text, "unexpected character 'z' in hex string");
   const Token jump = first_error("$a = {\n  4D [2] }");
   EXPECT_EQ(jump.line, 2U);
   EXPECT_EQ(jump.column, 6U);

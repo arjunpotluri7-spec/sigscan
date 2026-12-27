@@ -12,9 +12,9 @@ It shows algorithm and systems skills: all rules compile into one Aho-Corasick a
 **Tech stack:** C++20 · CMake + Ninja · GoogleTest · AddressSanitizer/UBSan · libFuzzer · clang-format/clang-tidy · GitHub Actions (Linux + macOS)
 
 **Highlights**
-- Hand-written lexer, parser and Aho-Corasick matching engine (about 5,000 lines, no third-party matching library)
+- Hand-written lexer, parser and Aho-Corasick matching engine (about 2,700 lines, no third-party matching library)
 - Every match explains itself, e.g. *"matched because $a found at 0x49 and 1 of ($b, $c) found"*
-- 99 tests, sanitizer builds, and fuzzing that checks the fast engine against a simple reference engine
+- 121 tests, sanitizer builds, and fuzzing that checks the fast engine against a simple reference engine
 
 **Run it locally:**
 
@@ -32,31 +32,33 @@ Full setup is in [Build & install](#build--install).
 ## Why this exists
 
 During triage you often know what you are looking for (a marker string from an incident report, a
-config key, a header with a few variable bytes) and need to sweep a directory for it. `grep`
-handles one literal at a time and knows nothing about UTF-16, wildcards or "two of these five".
-Full YARA is powerful, but its engine is large and its output says *that* a rule matched, not
-*why*.
+config key, a header with a few variable bytes) and need to sweep a directory for it. `grep` can
+search for a list of words, but UTF-16 text and conditions such as "two of these five" are not
+what it is for. Full YARA is powerful, but its engine is large, and while it can list the strings
+it found, it does not say which part of the condition they satisfied.
 
-Sigscan is the small, readable middle ground. Its rule language covers the parts of YARA used
-most in practice, every match comes with a one-line explanation built from the actual offsets,
-counts and sizes, and the whole engine (lexer, parser, Aho-Corasick matcher, condition
-evaluator) is about 5,000 lines of C++20 that you can read in an afternoon. It is
+Sigscan is the small, readable middle ground. Its rule language is a small subset of YARA's (no
+regular expressions, for example), and every match comes with a one-line explanation built from
+the actual offsets, counts and sizes. The engine (lexer, parser, Aho-Corasick matcher, scanner,
+condition evaluator) is about 2,700 lines of C++20; the whole program is about 5,400. It is
 defensive by construction: no network, no subprocesses, no execution of scanned content.
 
 ## Distinctive feature: one-pass Aho-Corasick matching, fuzzed against a naive oracle
 
 - **Hand-written Aho-Corasick automaton.** Every literal and hex string from every loaded rule
-  is reduced to one *atom* (the longest literal run, case-folded), and all atoms go into a single
-  automaton. Each file is read once, in 1 MiB chunks, and every byte costs one table lookup no
-  matter how many rules are loaded. Candidate hits are then verified against the full pattern
-  (wildcards, exact case) at the right offset.
+  is reduced to one *atom* (the longest literal run, case-folded, at most 32 bytes), and all atoms
+  go into a single automaton. Each file is read once, in 1 MiB chunks, and moving the automaton
+  forward costs the same two array lookups per byte (byte to alphabet class, then state and class
+  to next state) no matter how many rules are loaded. Candidate hits are then verified against the
+  full pattern (wildcards, exact case) at the right offset.
 - **Compact dense DFA.** Failure links are compiled away into a dense transition table, bytes that
   no atom uses share one *alphabet class* (369 states x 44 classes = 63 KB for the demo rules
   instead of 369 x 256), and each table entry stores a pre-multiplied row offset plus an
-  "output here" flag bit, so the hot loop has no multiply and no second lookup.
-- **Proven boundaries.** Chunks overlap by (longest pattern - 1) bytes and a hit is kept only if
-  it ends inside the new bytes, so a pattern that straddles a chunk boundary is found exactly
-  once. Tests check this for every chunk size from 1 to 40 bytes and on a real 192 KiB file.
+  "output here" flag bit, so the hot loop has no multiply and finds out whether anything matched
+  from the entry it has already loaded.
+- **Tested boundaries.** Chunks overlap by a little more than the longest pattern, and each hit is
+  reported only in the first chunk that holds all of it and the bytes shown around it, so a
+  pattern that straddles a chunk boundary is found exactly once. Tests check this for every chunk size from 1 to 40 bytes and on a real 192 KiB file.
 - **A naive scanner as an oracle and a baseline.** `naive_find_all` checks every pattern at every
   offset. A property test (60 fixed seeds) and the `fuzz_matcher` harness require the automaton
   to produce exactly the same hits, and `sigscan bench` times both on the same bytes.
@@ -86,7 +88,7 @@ defensive by construction: no network, no subprocesses, no execution of scanned 
   scanning dashboards.
 - **Safe directory scanning**: recursive, sorted (deterministic) output, directory symlinks never
   followed, file symlinks only with `--follow-symlinks`, `--skip` globs (`*`, `?`, `**`) that also
-  prune directories, a `--max-files` cap, and a `--max-filesize` cap (default 64 MiB) enforced with
+  prune directories, folders and files that cannot be read listed as errors, a `--max-files` cap, and a `--max-filesize` cap (default 64 MiB) enforced with
   `fstat` and again while reading.
 - **Parallel and deterministic**: `--threads N` scans files on a small worker pool; results are
   written into per-file slots and always reported in path order, so the output is byte-identical
@@ -121,13 +123,15 @@ defensive by construction: no network, no subprocesses, no execution of scanned 
 | `file_io.cpp` | Read-only `O_NOFOLLOW` / `O_NONBLOCK` file handle with `fstat` checks |
 | `report.cpp`, `json_writer.cpp` | Table, JSON and SARIF writers; UTF-8-safe JSON escaping |
 | `worker_pool.cpp`, `log.cpp` | Thread pool with deterministic result slots; text/JSON structured logging |
+| `text_safety.cpp` | Makes untrusted file names and rule text safe to print in a terminal |
 | `src/cli/cli.cpp` | Subcommands, options, config file, exit codes, safe `--output` writing |
 
 ## Build & install
 
-Requirements: a C++20 compiler, Ninja, Python 3 (for the sample generator check) and CMake 3.25+.
-Tested with Apple clang 21 locally and with the clang that ships on GitHub's `ubuntu-latest` and
-`macos-latest` runners in CI; GCC 12+ should work but is not tested. The CI-pinned CMake,
+Requirements: a C++20 compiler, Ninja, Python 3 (for the sample generator check), CMake 3.25+, and
+git with an internet connection for the first configure, which downloads GoogleTest (add
+`-DSIGSCAN_BUILD_TESTS=OFF` to skip it). CI builds with the clang on GitHub's `ubuntu-latest` and
+`macos-latest` runners and with GCC on `ubuntu-latest`. The CI-pinned CMake,
 clang-format and clang-tidy can be installed locally:
 
 ```bash
@@ -147,8 +151,9 @@ cmake --install build/release --prefix ~/.local     # optional: installs bin/sig
   equivalent, so symlink protection would rely on the walker alone). Treat Windows as
   unsupported for now.
 
-Presets: `dev` (Debug, warnings as errors), `asan` (Debug + ASan + UBSan), `release`, and `fuzz`
-(libFuzzer targets; Linux clang only).
+Presets: `dev` (Debug), `asan` (Debug + ASan + UBSan), `release`, and `fuzz` (libFuzzer targets;
+Linux clang only). `dev` and `asan` treat warnings as errors. `release` does not, so a new
+compiler with a new warning cannot stop someone from building the program.
 
 ## Quick start against `samples/`
 
@@ -182,7 +187,7 @@ sigscan --version | --help          (sigscan COMMAND --help for details)
 | `--show-strings` | off | Hex/ASCII snippets for up to 8 hits per string |
 | `--max-filesize SIZE` | `64MB` | Larger files are reported as skipped (`KB`, `MB`, `GB` suffixes) |
 | `--max-matches N` | `1000` | Offsets stored per string (counts stay exact) |
-| `--max-files N` | `100000` | Stop walking after N files (reported as truncated) |
+| `--max-files N` | `100000` | Stop walking after N files (reported as truncated; which N depends on the order the file system lists them) |
 | `--skip GLOB` | none | Skip matching paths; matched against the path relative to the root and the file name |
 | `--follow-symlinks` | off | Include symlinked files met while walking (directory symlinks are never followed) |
 | `-j, --threads N` | CPUs, max 8 | Worker threads; output order does not change |
@@ -342,17 +347,17 @@ check failed: 6 errors, 0 warnings
 - **sarif**: SARIF 2.1.0 with one run; `tool.driver.rules` describes every loaded rule
   (`shortDescription` from `meta.description`, `level` from severity, `security-severity`
   9.5/8.0/5.0/2.0), and each result has the why line as its message and a `region.byteOffset` /
-  `byteLength` for the first hit of each matched string. Unreadable or skipped files appear as
+  `byteLength` for the first hit of each matched string (at most 10 strings per result). Unreadable or skipped files appear as
   `toolExecutionNotifications`.
 
 | Exit code | Meaning |
 |---|---|
 | `0` | Ran fine; no match at or above `--fail-on` |
 | `1` | At least one match at or above `--fail-on` (default `low`, so any match) |
-| `2` | Usage, configuration, rule or input error (bad option, rule diagnostics, missing path, refused `--output` overwrite) |
+| `2` | Usage, configuration, rule, input or output error (bad option, rule diagnostics, missing path, refused `--output` overwrite, report could not be written) |
 
-Unreadable or oversized files inside a scan are reported and counted but do not change the exit
-code on their own.
+Unreadable files and folders and oversized files are reported and counted but do not change the
+exit code on their own, so check `skipped` and `errors` in the summary before calling a scan clean.
 
 ## Testing
 
@@ -362,31 +367,36 @@ cmake --preset asan && cmake --build --preset asan && ctest --preset asan
 ./tools/lint.sh      # clang-format --dry-run --Werror + clang-tidy on src/lib
 ```
 
-`ctest` runs 99 tests: 96 GoogleTest cases, a check that `samples/files` is exactly what
+`ctest` runs 121 tests: 118 GoogleTest cases, a check that `samples/files` is exactly what
 `samples/generate.py` produces, and the two fuzz smoke drivers (2,000 mutations each). The
 GoogleTest suite covers:
 
-- the lexer and parser: every construct, every error message with its `line:col`, error
-  recovery, precedence, depth limits, duplicate names across files;
+- the lexer and parser: every construct, the error messages (most with their exact `line:col`),
+  error recovery, precedence, depth and size limits, duplicate names across files;
 - the matcher: Aho-Corasick against the naive matcher on randomized inputs (60 fixed seeds,
   text/nocase/wide/hex patterns over a small alphabet), the classic `he/she/his/hers` dictionary,
   alphabet classes, atom sharing, the table-size budget;
 - scanning: chunk boundaries for every chunk size 1-40 and in a 192 KiB file, overlapping hits,
-  every condition operator, counts, offsets, `at`, `in`, `filesize`, the offset cap, snippets,
+  every condition operator, counts, offsets, `at`, `in`, `filesize`, the offset cap, snippets
+  (identical for every chunk size),
   and the exact "why" text;
 - directory walking: symlinked files and directories not followed, a symlink loop, skip globs
-  pruning directories, `--max-files`, and a file swapped for a symlink after the walk;
+  pruning directories, `--max-files`, folders that cannot be opened, and a file swapped for a
+  symlink after the walk;
 - the CLI: exit codes 0/1/2, `--fail-on`, the JSON schema, SARIF structure, `--output` mode
-  0600 and overwrite refusal, config files, JSON logs, and identical output for 1 and 8 threads;
+  0600 and overwrite refusal, failed writes, hostile file names, config files, JSON logs, and
+  identical output for 1, 2, 3, 8, 16 and 64 threads;
+- the worker pool: every task runs once, exceptions reach the caller, and a system that refuses
+  new threads;
 - a regression over all 13 sample files (expected matches *and* non-matches) at two chunk sizes.
 
 ### Sanitizers and fuzzing: what ran where
 
 | What | Where | Result |
 |---|---|---|
-| Full test suite under ASan + UBSan (`asan` preset) | locally (macOS, Apple clang 21) and in CI (Ubuntu, clang) | locally: 99/99 passed |
-| Fuzz smoke driver, `fuzz_rule_parser`, ASan + UBSan | locally | 5 seeds + 25,000 mutated inputs per run, seeds 1 and 2 (18.4 MB and 18.7 MB), clean |
-| Fuzz smoke driver, `fuzz_matcher`, ASan + UBSan | locally | 5 seeds + 25,000 mutated inputs per run, seeds 1 and 2 (3.1 MB each), clean |
+| Full test suite, debug build | CI (Ubuntu and macOS, clang) | runs on every push |
+| Full test suite, release build | CI (Ubuntu, GCC) | runs on every push |
+| Full test suite under ASan + UBSan (`asan` preset) | CI (Ubuntu, clang) | runs on every push; one test that uses up all file descriptors is skipped, because UBSan needs one |
 | Fuzz smoke driver, 20,000 mutations per target | CI (Ubuntu, ASan + UBSan) | runs on every push |
 | libFuzzer (coverage-guided), 60 s per target | CI only (Ubuntu clang) | runs on every push |
 
@@ -395,7 +405,8 @@ smoke driver (`fuzz/smoke_main.cpp`) feeds the same `LLVMFuzzerTestOneInput` ent
 the seed corpus plus deterministic mutations (bit flips, byte edits, range deletes and
 duplicates, rule-language dictionary tokens, splices). `fuzz_matcher` is differential: it builds
 random text/nocase/wide/hex patterns from the input and aborts unless the automaton, the naive
-matcher and a chunked scan with a fuzzer-chosen chunk size all agree.
+matcher and a chunked scan with a fuzzer-chosen chunk size all agree, including the snippets, and
+unless counts stay exact when only a few offsets are kept.
 
 ## Performance notes
 
@@ -441,7 +452,9 @@ speedup: 13.9x (1 MB = 1048576 bytes); both engines found identical hits
 
 The automaton's throughput is the same (about 508 MB/s) for 23 and 400 patterns, while the naive
 scanner slows down roughly in proportion to the pattern count (one pass per pattern), so the gap
-widens as rule packs grow. Matching is single-threaded per file; `--threads` parallelizes across
+widens as rule packs grow. The naive scanner is deliberately simple: it compares every pattern at
+every position. Searching for each pattern with an optimized routine would narrow the gap, so read
+the speedup as "against checking one by one", not as a comparison with YARA. Matching is single-threaded per file; `--threads` parallelizes across
 files.
 
 ## Limitations
@@ -455,8 +468,14 @@ files.
   transcoding of non-ASCII text).
 - **Offset cap.** Only the first `--max-matches` offsets per string are kept (counts stay exact),
   so `at`/`in` conditions cannot see occurrences beyond the cap.
-- **Single-byte anchors** (hex strings whose longest literal run is one byte) are accepted with a
-  warning but can be slow on large inputs, because every occurrence of that byte must be verified.
+- **Single-byte anchors** (one-letter text strings, and hex strings whose longest literal run is
+  one byte) are accepted with a warning but can be slow on large inputs, because every occurrence
+  of that byte must be verified.
+- **Worst cases are slow and use memory.** Offsets are capped per string, not in total, so thousands
+  of very short strings can use gigabytes on a file full of matches. Matches are verified byte by
+  byte, so thousands of strings that share a very common start, or a 4,000-byte string of one
+  repeated letter in a file full of that letter, take far longer than normal text. Load rule files
+  only from people you trust.
 - **Whole-file size cap.** Files above `--max-filesize` are skipped, not partially scanned.
 - **Not a sandbox.** Sigscan never executes files, but it is a content matcher: it does not
   unpack archives, decompress, or emulate anything.

@@ -95,7 +95,8 @@ Nesting is limited to 64 levels.
 
 `SET` is `them` (every string in the rule) or a parenthesised list of identifiers and prefix
 wildcards, such as `($a, $b)`, `($cfg*)` or `($*)`. A wildcard that matches no string is an
-error.
+error. All uses of `them` and wildcards in one file may stand for at most 1,000,000 strings in
+total, counting every string of the rule each time.
 
 Numbers are decimal or `0x` hex and may carry a `KB` (x1024) or `MB` (x1048576) suffix, as in
 `filesize < 5MB` or `$a at 0x1A0`. Every number must fit in 64 bits; overflow is an error.
@@ -110,8 +111,8 @@ part of the language, is an error.
 - Counts (`#a`) are always exact. Offsets used by `at`, `in`, the "why" line and the report are
   kept for the first `--max-matches` occurrences of each string (default 1000); with more
   occurrences than that, `at`/`in` only see the stored ones.
-- Files are matched in 1 MiB chunks with an overlap of (longest pattern - 1) bytes, so a pattern
-  that crosses a chunk boundary is found exactly once.
+- Files are matched in 1 MiB chunks that overlap by a little more than the longest pattern, so a
+  pattern that crosses a chunk boundary is found exactly once.
 
 ## Diagnostics
 
@@ -124,7 +125,9 @@ rule bad4 { condition: $missing and unknown_identifier }
 ```
 
 After an error, the parser skips to the next `rule` keyword and keeps going, so one run reports
-problems in several rules (up to 50 per file).
+problems in several rules (it stops after 50 errors per file; warnings never reject a file). Long
+source lines are cut to the 200 bytes around the problem, and control characters are shown as `?`
+or `\xHH`.
 
 ## JSON report schema (version 1)
 
@@ -142,7 +145,7 @@ problems in several rules (up to 50 per file).
 | `matches[].why` | string | one-line explanation |
 | `matches[].strings[]` | object[] | strings of the rule that were found: `id`, `count`, `offsets` (number[]), `offsets_truncated` (bool) and, with `--show-strings`, `snippets[]` of `{offset, length, context_offset, hex, ascii}` |
 | `skipped[]` | object[] | `{file, reason}` for files over `--max-filesize` |
-| `errors[]` | object[] | `{file, message}` for files that could not be read |
+| `errors[]` | object[] | `{file, message}` for files and directories that could not be read |
 
 The SARIF output follows SARIF 2.1.0: one run, `tool.driver.rules` lists every loaded rule
 (with `properties.tags`, `severity` and `security-severity`), and each result points at the

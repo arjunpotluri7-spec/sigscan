@@ -54,8 +54,16 @@ void run_parallel(std::size_t count, unsigned threads,
   };
   std::vector<std::thread> pool;
   pool.reserve(workers);
-  for (std::size_t w = 0; w < workers; ++w) {
-    pool.emplace_back(worker);
+  try {
+    for (std::size_t w = 0; w < workers; ++w) {
+      pool.emplace_back(worker);
+    }
+  } catch (...) {
+    // The system refused another thread (a process or memory limit). Letting this escape would
+    // destroy running threads and abort the program, so carry on with the threads we have.
+    if (pool.empty()) {
+      worker();
+    }
   }
   for (std::thread& t : pool) {
     t.join();

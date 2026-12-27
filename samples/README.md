@@ -6,7 +6,7 @@ EICAR test file, and no strings taken from real malware families.
 - `rules/demo.sig` holds six demo rules. Their strings are fictional markers invented for this
   project, such as `SIGSCAN-DEMO-PAYLOAD`, `SIGSCAN_BEACON_INTERVAL=` and `evil.example.net`
   (`example.net` and `example.org` are reserved documentation domains). Together the rules use
-  every feature of the rule language.
+  most features of the rule language.
 - `files/` holds the files the rules are tested against. **All of them are written by
   [`generate.py`](generate.py)**, so the origin of every byte is visible: fixed text, UTF-16LE
   encodings of fixed text, and filler from a tiny seeded linear congruential generator.

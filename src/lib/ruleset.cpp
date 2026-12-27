@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <span>
 #include <string>
 #include <utility>
 #include <vector>
@@ -65,6 +66,8 @@ bool RulesetBuilder::add_source(std::string_view source, std::string_view filena
   for (Diagnostic& d : parsed.diagnostics) {
     diagnostics_.push_back(std::move(d));
   }
+  const Lexer lexer(source);  // for quoting source lines; built once, not once per duplicate
+  std::size_t duplicates = 0;
   for (Rule& rule : parsed.rules) {
     const auto existing = names_.find(rule.name);
     if (existing != names_.end()) {
@@ -73,10 +76,16 @@ bool RulesetBuilder::add_source(std::string_view source, std::string_view filena
       d.loc = rule.loc;
       d.message = "duplicate rule name '" + rule.name + "' (first defined at " +
                   format_loc(existing->second) + ")";
-      Lexer lexer(source);
-      d.source_line = lexer.line_text(rule.loc.line);
+      d.set_source(lexer.line_text(rule.loc.line));
       diagnostics_.push_back(std::move(d));
       ok = false;
+      if (++duplicates == kMaxErrorsPerFile) {
+        diagnostics_.push_back(Diagnostic{.level = DiagLevel::Error,
+                                          .loc = rule.loc,
+                                          .message = "too many duplicate rule names; stopping",
+                                          .source_line = {}});
+        break;
+      }
       continue;
     }
     names_.emplace(rule.name, rule.loc);
@@ -105,7 +114,7 @@ CompileResult RulesetBuilder::compile(const CompileOptions& options) {
     return result;
   }
   auto rs = std::make_shared<Ruleset>();
-  std::map<std::vector<std::uint8_t>, std::uint32_t> atom_ids;
+  std::map<std::string, std::uint32_t> atom_ids;
 
   for (std::size_t r = 0; r < rules_.size(); ++r) {
     const Rule& rule = rules_[r];
@@ -144,16 +153,16 @@ CompileResult RulesetBuilder::compile(const CompileOptions& options) {
                       "' is anchored on a single byte, which makes scanning slower";
           diagnostics_.push_back(std::move(d));
         }
-        std::vector<std::uint8_t> key(
-            p.bytes.begin() + static_cast<std::ptrdiff_t>(atom.offset),
-            p.bytes.begin() + static_cast<std::ptrdiff_t>(atom.offset + atom.length));
-        for (std::uint8_t& b : key) {
-          b = fold_byte(b);
+        const auto atom_bytes =
+            std::span<const std::uint8_t>(p.bytes).subspan(atom.offset, atom.length);
+        std::string key;
+        for (const std::uint8_t b : atom_bytes) {
+          key += static_cast<char>(fold_byte(b));
         }
         auto [it, inserted] =
             atom_ids.try_emplace(key, static_cast<std::uint32_t>(rs->atom_refs_.size()));
         if (inserted) {
-          rs->automaton_.add(key);
+          rs->automaton_.add(atom_bytes);  // add() folds case itself
           rs->atom_refs_.emplace_back();
         }
         const std::size_t pattern_id = rs->patterns_.size();

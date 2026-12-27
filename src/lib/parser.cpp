@@ -4,7 +4,9 @@
 #include <array>
 #include <cstddef>
 #include <exception>
+#include <map>
 #include <memory>
+#include <set>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -76,9 +78,9 @@ class Parser {
   ParseOutput run() {
     cur_ = lexer_.next();
     while (cur_.kind != TokenKind::End) {
-      if (out_.diagnostics.size() >= kMaxDiagnosticsPerFile) {
+      if (errors_ >= kMaxErrorsPerFile) {  // warnings do not count: they never reject a file
         add_diag(DiagLevel::Error, cur_.line, cur_.column,
-                 "too many errors; stopping after " + std::to_string(kMaxDiagnosticsPerFile));
+                 "too many errors; stopping after " + std::to_string(kMaxErrorsPerFile));
         break;
       }
       try {
@@ -158,7 +160,8 @@ class Parser {
     d.level = level;
     d.loc = SourceLocation{std::string(file_), line, column};
     d.message = std::move(message);
-    d.source_line = lexer_.line_text(line);
+    d.set_source(lexer_.line_text(line));
+    errors_ += level == DiagLevel::Error ? 1 : 0;
     out_.diagnostics.push_back(std::move(d));
   }
 
@@ -187,8 +190,9 @@ class Parser {
       if (cur_.kind != TokenKind::Identifier || is_keyword(cur_.text)) {
         fail_here("expected at least one tag after ':' but found " + describe(cur_));
       }
+      std::set<std::string> seen;
       while (cur_.kind == TokenKind::Identifier && !is_keyword(cur_.text)) {
-        if (std::find(rule.tags.begin(), rule.tags.end(), cur_.text) != rule.tags.end()) {
+        if (!seen.insert(cur_.text).second) {
           fail_here("duplicate tag '" + cur_.text + "'");
         }
         rule.tags.push_back(cur_.text);
@@ -203,6 +207,7 @@ class Parser {
       parse_meta(rule);
     }
     used_.clear();
+    string_ids_.clear();
     if (is_word("strings")) {
       advance();
       expect(TokenKind::Colon, "expected ':' after 'strings'");
@@ -211,9 +216,6 @@ class Parser {
     used_.assign(rule.strings.size(), false);
 
     if (!is_word("condition")) {
-      if (is_word("meta")) {
-        fail_here("the 'meta' section must come before 'strings'");
-      }
       fail_here("expected 'condition:' in rule '" + rule.name + "' but found " + describe(cur_));
     }
     advance();
@@ -240,10 +242,14 @@ class Parser {
   }
 
   void parse_meta(Rule& rule) {
+    std::set<std::string> seen;
     while (cur_.kind == TokenKind::Identifier && !is_word("strings") && !is_word("condition")) {
+      if (is_keyword(cur_.text)) {
+        fail_here("'" + cur_.text + "' is a reserved word and cannot be used as a meta key");
+      }
       MetaEntry entry;
       entry.key = cur_.text;
-      if (rule.find_meta(entry.key) != nullptr) {
+      if (!seen.insert(entry.key).second) {
         fail_here("duplicate meta key '" + entry.key + "'");
       }
       advance();
@@ -290,10 +296,8 @@ class Parser {
       StringDef def;
       def.id = cur_.text;
       def.loc = loc_of(cur_);
-      for (const StringDef& existing : rule.strings) {
-        if (existing.id == def.id) {
-          fail_here("duplicate string identifier '" + def.id + "' in rule '" + rule.name + "'");
-        }
+      if (!string_ids_.try_emplace(def.id, rule.strings.size()).second) {
+        fail_here("duplicate string identifier '" + def.id + "' in rule '" + rule.name + "'");
       }
       advance();
       expect(TokenKind::Assign, "expected '=' after '" + def.id + "'");
@@ -343,7 +347,7 @@ class Parser {
   // --- conditions ----------------------------------------------------------------------------
 
   void check_depth(std::size_t depth) const {
-    if (depth >= kMaxConditionDepth) {
+    if (depth > kMaxConditionDepth) {
       fail_here("condition is nested too deeply (limit " + std::to_string(kMaxConditionDepth) +
                 ")");
     }
@@ -397,11 +401,10 @@ class Parser {
   }
 
   std::size_t resolve(const Rule& rule, const Token& tok) {
-    for (std::size_t i = 0; i < rule.strings.size(); ++i) {
-      if (rule.strings[i].id == tok.text) {
-        used_[i] = true;
-        return i;
-      }
+    const auto found = string_ids_.find(tok.text);
+    if (found != string_ids_.end()) {
+      used_[found->second] = true;
+      return found->second;
     }
     const std::string shown = tok.kind == TokenKind::CountId ? "#" + tok.text.substr(1) : tok.text;
     if (rule.strings.empty()) {
@@ -533,6 +536,15 @@ class Parser {
     fail_here("unknown identifier '" + tok.text + "'");
   }
 
+  // Charges for looking through every string of the rule once, for `them` or one `$prefix*`.
+  void charge_set(const Rule& rule) {
+    set_size_ += rule.strings.size();
+    if (set_size_ > kMaxSetSizePerFile) {
+      fail_here("string sets in this file add up to more than " +
+                std::to_string(kMaxSetSizePerFile) + " strings");
+    }
+  }
+
   std::unique_ptr<Expr> parse_of(const Rule& rule, const Token& quant_tok) {
     auto node = make_expr(ExprKind::Of, loc_of(quant_tok));
     if (quant_tok.kind == TokenKind::Number) {
@@ -549,6 +561,7 @@ class Parser {
       if (rule.strings.empty()) {
         fail_here("'them' used in rule '" + rule.name + "', which has no strings");
       }
+      charge_set(rule);
       for (std::size_t i = 0; i < rule.strings.size(); ++i) {
         node->set.push_back(i);
         used_[i] = true;
@@ -566,6 +579,7 @@ class Parser {
           node->set.push_back(resolve(rule, cur_));
           text += cur_.text;
         } else if (cur_.kind == TokenKind::StringWildcard) {
+          charge_set(rule);
           bool any = false;
           for (std::size_t i = 0; i < rule.strings.size(); ++i) {
             if (rule.strings[i].id.starts_with(cur_.text)) {
@@ -612,7 +626,10 @@ class Parser {
   std::string_view file_;
   Token cur_;
   ParseOutput out_;
-  std::vector<bool> used_;
+  std::vector<bool> used_;                         // per string of the current rule
+  std::map<std::string, std::size_t> string_ids_;  // name -> index in the current rule
+  std::size_t errors_ = 0;
+  std::size_t set_size_ = 0;
 };
 
 }  // namespace

@@ -35,8 +35,7 @@
       "displayName": "Optimized release build",
       "inherits": "base",
       "cacheVariables": {
-        "CMAKE_BUILD_TYPE": "Release",
-        "SIGSCAN_WERROR": "ON"
+        "CMAKE_BUILD_TYPE": "Release"
       }
     },
     {

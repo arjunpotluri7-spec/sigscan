@@ -46,6 +46,25 @@ jobs:
           ./build/dev/sigscan scan -r samples/rules/demo.sig --format sarif samples/files > /dev/null || test $? -eq 1
           ./build/dev/sigscan check samples/rules/demo.sig
 
+  gcc-release:
+    name: Release build and tests with GCC
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -r tools/requirements.txt
+      - run: sudo apt-get update && sudo apt-get install -y ninja-build
+      - name: Configure (the README's release build, with warnings as errors)
+        run: cmake --preset release -DSIGSCAN_WERROR=ON
+        env:
+          CXX: g++
+      - name: Build
+        run: cmake --build --preset release
+      - name: Test
+        run: ctest --preset release
+
   sanitizers:
     name: ASan + UBSan tests and fuzz smoke
     runs-on: ubuntu-latest

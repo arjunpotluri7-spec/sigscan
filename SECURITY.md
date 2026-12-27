@@ -45,21 +45,30 @@ weaken them will not be accepted.
   their bytes are inspected. There are no subprocesses, no shell, no plugins, and no network
   code at all.
 - **No symlink surprises.** Directory walking never descends into directory symlinks (which also
-  rules out symlink loops) and skips file symlinks unless `--follow-symlinks` is given. Walked
-  files are opened with `O_NOFOLLOW`, so a file swapped for a symlink between the walk and the
-  open is refused rather than followed. FIFOs, sockets and devices are skipped, and files are
-  opened with `O_NONBLOCK` so a FIFO can never block a scan.
+  rules out symlink loops) and skips file symlinks unless `--follow-symlinks` is given. Without
+  that option, walked files are opened with `O_NOFOLLOW`, so a file swapped for a symlink between
+  the walk and the open is refused rather than followed. FIFOs, sockets and devices are skipped, and files are
+  opened with `O_NONBLOCK` so a FIFO can never block a scan. Known limit: `O_NOFOLLOW` protects the
+  last part of a path only, so someone who can replace a *parent folder* with a symlink during a
+  scan could still redirect it. Do not scan folders that an attacker is changing at that moment.
+- **No silent gaps.** A folder that cannot be opened (permissions, or nested deeper than the
+  open-file limit) is listed as an error, not skipped quietly.
 - **Bounded resource use.** Every file is size-checked with `fstat` and again while reading
   (default cap 64 MiB, `--max-filesize`); oversized files are reported as skipped. Reads are
   chunked (1 MiB) with a small overlap, so memory does not grow with file size. Offsets kept per
   string are capped (`--max-matches`, counts stay exact), the walk is capped (`--max-files`), rule
   and config files are capped at 4 MiB / 1 MiB, the automaton's transition table is capped at
-  256 MiB, and condition nesting is capped at 64 levels so hostile rules cannot exhaust the stack.
+  256 MiB, string sets are capped at 1,000,000 entries per rule file, and condition nesting is
+  capped at 64 levels so hostile rules cannot exhaust the stack. Known limit: total matching time and the total number of stored offsets are not
+  capped, so rules can be written to be slow or to use a lot of memory (see "Limitations" in the
+  README).
 - **Defensive parsing.** The rule lexer and parser are hand-written with explicit bounds checks
-  and checked 64-bit arithmetic for every number, size suffix and offset. Bad input produces a
-  `file:line:col` diagnostic, never a crash. Both the parser and the matcher are fuzzed (libFuzzer
+  and checked 64-bit arithmetic for every number, size suffix and offset. Bad input is
+  meant to end in a `file:line:col` diagnostic, not a crash. Both the parser and the matcher are fuzzed (libFuzzer
   in CI, plus a portable smoke driver under ASan and UBSan).
 - **Safe output.** Reports go to stdout or to `--output`, which is created with mode `0600`,
   refuses to overwrite an existing file without `--force`, and refuses to write through a
   symlink (`O_NOFOLLOW`). JSON and SARIF strings are escaped, and invalid UTF-8 in file names is
-  replaced rather than emitted raw.
+  replaced rather than emitted raw. In the table, the logs and rule errors, control characters and
+  characters that reverse the text are shown as `\xHH`, `\uHHHH` or `?`, so a file name cannot
+  clear the screen or forge a line of the report.

@@ -2,7 +2,7 @@
 //
 // Every string below is a fictional marker invented for the synthetic files in samples/files
 // (see samples/generate.py). None of them comes from real malware. Together the rules exercise
-// every feature of the rule language: text, nocase, wide, ascii, escapes, hex with wildcards,
+// most features of the rule language: text, nocase, wide, ascii, escapes, hex with wildcards,
 // counts, at, in, filesize, string sets with wildcards, any/all/N of, and, or, not.
 
 rule Demo_Dropper_Strings : dropper demo

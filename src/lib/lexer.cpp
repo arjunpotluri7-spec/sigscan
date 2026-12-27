@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <limits>
 #include <string>
+#include <string_view>
 #include <utility>
 
 namespace sigscan {
@@ -108,19 +109,16 @@ Lexer::Lexer(std::string_view source) : src_(source) {
   }
 }
 
-std::string Lexer::line_text(std::uint32_t line) const {
+std::string_view Lexer::line_text(std::uint32_t line) const {
   if (line == 0 || line > line_starts_.size()) {
     return {};
   }
   const std::size_t start = line_starts_[line - 1];
-  std::size_t end = src_.find('\n', start);
-  if (end == std::string_view::npos) {
-    end = src_.size();
-  }
+  std::size_t end = line < line_starts_.size() ? line_starts_[line] - 1 : src_.size();
   if (end > start && src_[end - 1] == '\r') {
     --end;
   }
-  return std::string(src_.substr(start, end - start));
+  return src_.substr(start, end - start);
 }
 
 char Lexer::peek(std::size_t ahead) const {

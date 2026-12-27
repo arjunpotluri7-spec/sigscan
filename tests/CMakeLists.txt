@@ -20,6 +20,7 @@ add_executable(sigscan_tests
   test_samples.cpp
   test_scanner.cpp
   test_walker.cpp
+  test_worker_pool.cpp
 )
 target_link_libraries(sigscan_tests PRIVATE sigscan_cli sigscan_lib sigscan_flags GTest::gtest_main)
 target_compile_definitions(sigscan_tests PRIVATE SIGSCAN_SOURCE_DIR="${PROJECT_SOURCE_DIR}")

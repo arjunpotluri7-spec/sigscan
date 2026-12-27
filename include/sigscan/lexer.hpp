@@ -59,8 +59,9 @@ class Lexer {
 
   Token next();
 
-  // The text of a 1-based line, without the newline. Empty if out of range.
-  [[nodiscard]] std::string line_text(std::uint32_t line) const;
+  // The text of a 1-based line, without the newline. Empty if out of range. Points into the
+  // source, so asking for the same long line many times costs nothing extra.
+  [[nodiscard]] std::string_view line_text(std::uint32_t line) const;
 
  private:
   [[nodiscard]] bool at_end() const { return pos_ >= src_.size(); }
